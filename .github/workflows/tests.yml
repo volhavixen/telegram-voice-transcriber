@@ -10,6 +10,12 @@ on:
     paths-ignore:
       - '**/*.md'
   workflow_dispatch:
+    inputs:
+      deploy_legacy_vps:
+        description: 'Deploy the legacy polling bot to VPS after a safe webhook cutover'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   test:
@@ -40,7 +46,7 @@ jobs:
 
   deploy:
     name: Deploy to VPS
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.VPS_DEPLOY_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_legacy_vps && github.ref == 'refs/heads/main' && vars.VPS_DEPLOY_ENABLED == 'true'
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -68,6 +74,6 @@ jobs:
         env:
           VPS_HOST: ${{ vars.VPS_HOST }}
         run: |
-          scp bot.py requirements.txt "telegramdeploy@${VPS_HOST}:/opt/telegram-voice-transcriber/"
+          scp bot.py inference_process.py requirements.txt "telegramdeploy@${VPS_HOST}:/opt/telegram-voice-transcriber/"
           scp -r deploy "telegramdeploy@${VPS_HOST}:/opt/telegram-voice-transcriber/"
           ssh "telegramdeploy@${VPS_HOST}" 'cd /opt/telegram-voice-transcriber && .venv/bin/python -m pip install --no-cache-dir -r requirements.txt && sudo /usr/bin/systemctl restart telegram-voice-transcriber.service && sudo /usr/bin/systemctl is-active telegram-voice-transcriber.service'

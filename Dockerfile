@@ -13,7 +13,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+COPY bot.py inference_process.py ./
 
 # Модель Whisper скачается и закешируется в /root/.cache при первом запуске.
 # Монтируйте volume на этот путь в docker-compose.yml, чтобы не скачивать

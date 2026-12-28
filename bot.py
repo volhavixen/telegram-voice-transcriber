@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramEntityTooLarge, TelegramUnauthorizedError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramUnauthorizedError
 from aiogram.filters import CommandStart
 from aiogram.types import Message
 from dotenv import load_dotenv
-from faster_whisper import WhisperModel
+from inference_process import (
+    AudioTooLongError, InferenceSettings, InferenceTimeoutError, run_inference,
+)
 
 # "pyrogram" is imported from the "kurigram" package (see requirements.txt) — kurigram is an
 # actively maintained drop-in replacement for the original, now-stale Pyrogram library, and it
@@ -74,17 +76,17 @@ if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан. Скопируйте .env.example в .env и заполните токен.")
 
 ALLOWED_USER_IDS = parse_user_ids(os.getenv("ALLOWED_USER_IDS", ""))
-WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "tiny").strip()
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "small").strip()
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip()
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip()
-WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "").strip() or None
-# 0 lets CTranslate2 pick a sensible default. Raise this on a beefy multi-core server to
-# speed up each individual transcription (this bot only ever runs one at a time, so more
-# threads per job — rather than more concurrent jobs — is where the CPU budget should go).
-WHISPER_CPU_THREADS = env_int("WHISPER_CPU_THREADS", 0, minimum=0)
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "ru").strip() or None
+# Keep CPU usage bounded by default; 0 explicitly opts into the engine default.
+WHISPER_CPU_THREADS = env_int("WHISPER_CPU_THREADS", 2, minimum=0)
 WHISPER_BEAM_SIZE = env_int("WHISPER_BEAM_SIZE", 1, minimum=1)
 MAX_AUDIO_DURATION = env_int("MAX_AUDIO_DURATION", 1800)
 MAX_QUEUE_SIZE = env_int("MAX_QUEUE_SIZE", 20)
+AUDIO_DOWNLOAD_TIMEOUT = env_int("AUDIO_DOWNLOAD_TIMEOUT", 120)
+TRANSCRIPTION_TIMEOUT = env_int("TRANSCRIPTION_TIMEOUT", 600)
 
 API_ID_RAW = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -109,6 +111,8 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 transcription_queue: asyncio.Queue["TranscriptionJob"] = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
 worker_busy = False
+# Downloads, queued jobs and the active job; reserved before the first await.
+admitted_jobs = 0
 
 pyro_client: PyrogramClient | None = None
 if LARGE_FILE_SUPPORT:
@@ -119,12 +123,6 @@ if LARGE_FILE_SUPPORT:
         bot_token=BOT_TOKEN,
         in_memory=True,
     )
-
-# Kicked off in main() right at startup so the model is usually already loaded (or at least
-# well on its way) by the time the first user sends audio, instead of only starting on the
-# first job and making that one user wait through the full load time.
-model_load_task: asyncio.Task[WhisperModel] | None = None
-
 
 @dataclass(slots=True)
 class TranscriptionJob:
@@ -182,47 +180,6 @@ async def download_audio(media, tmp_path: Path) -> None:
         raise RuntimeError("MTProto-загрузка не вернула файл (download_media() -> None)")
 
 
-def load_model() -> WhisperModel:
-    log.info(
-        "Загружаю Whisper: size=%s device=%s compute_type=%s cpu_threads=%s",
-        WHISPER_MODEL_SIZE,
-        WHISPER_DEVICE,
-        WHISPER_COMPUTE_TYPE,
-        WHISPER_CPU_THREADS or "auto",
-    )
-    loaded_model = WhisperModel(
-        WHISPER_MODEL_SIZE,
-        device=WHISPER_DEVICE,
-        compute_type=WHISPER_COMPUTE_TYPE,
-        cpu_threads=WHISPER_CPU_THREADS,
-    )
-    log.info("Модель загружена")
-    return loaded_model
-
-
-async def get_model() -> WhisperModel:
-    """Return the shared Whisper model, starting the load on first use if it hasn't
-    already been kicked off by main()."""
-    global model_load_task
-    if model_load_task is None:
-        model_load_task = asyncio.create_task(asyncio.to_thread(load_model), name="whisper-model-loader")
-    return await model_load_task
-
-
-def transcribe_sync(model: WhisperModel, audio_path: Path) -> str:
-    segments, _info = model.transcribe(
-        str(audio_path),
-        language=WHISPER_LANGUAGE,
-        vad_filter=True,
-        beam_size=WHISPER_BEAM_SIZE,
-        # Without this, faster-whisper feeds each segment's text back in as a prompt for the
-        # next one; on noisy or silent stretches that can snowball into repeated phrases
-        # ("hallucination loops"). Disabling it also skips that extra conditioning work.
-        condition_on_previous_text=False,
-    )
-    return " ".join(segment.text.strip() for segment in segments).strip()
-
-
 def split_text(text: str, limit: int = MAX_TELEGRAM_MESSAGE_LEN) -> list[str]:
     """Split on whitespace when possible, while respecting Telegram's limit."""
     chunks: list[str] = []
@@ -239,41 +196,69 @@ def split_text(text: str, limit: int = MAX_TELEGRAM_MESSAGE_LEN) -> list[str]:
     return chunks
 
 
+async def edit_progress(status: Message, text: str) -> None:
+    """Progress is optional: a deleted status must not discard an audio job."""
+    try:
+        await status.edit_text(text)
+    except TelegramAPIError as error:
+        log.warning("Не удалось обновить статус: %s", type(error).__name__)
+
+
 async def send_long_text(message: Message, status: Message, text: str) -> None:
-    if not text:
-        await status.edit_text("Не удалось распознать речь в этом сообщении 🤔")
-        return
-    chunks = split_text(text)
-    await status.edit_text(chunks[0])
+    chunks = split_text(text or "Не удалось распознать речь в этом сообщении 🤔")
+    try:
+        await status.edit_text(chunks[0])
+    except TelegramBadRequest as error:
+        if "message is not modified" not in error.message.lower():
+            await message.reply(chunks[0])
     for chunk in chunks[1:]:
         await message.reply(chunk)
 
 
+def cleanup_audio(path: Path | None) -> None:
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            log.error("Не удалось удалить временное аудио: %s", type(error).__name__)
+
+
 async def worker() -> None:
-    global worker_busy
+    global worker_busy, admitted_jobs
     while True:
         job = await transcription_queue.get()
         worker_busy = True
         try:
-            if job.position > 1:
-                await job.status.edit_text("Распознаю голосовое сообщение… ⏳")
-            if model_load_task is None or not model_load_task.done():
-                await job.status.edit_text("Загружаю модель распознавания… Первый запуск дольше обычного ⏳")
-            model = await get_model()
-            text = await asyncio.to_thread(transcribe_sync, model, job.audio_path)
+            await edit_progress(job.status, "Загружаю модель и распознаю аудио… ⏳")
+            settings = InferenceSettings(
+                model_size=WHISPER_MODEL_SIZE, device=WHISPER_DEVICE,
+                compute_type=WHISPER_COMPUTE_TYPE, cpu_threads=WHISPER_CPU_THREADS,
+                beam_size=WHISPER_BEAM_SIZE, language=WHISPER_LANGUAGE,
+                max_audio_duration=MAX_AUDIO_DURATION,
+            )
+            text = await run_inference(job.audio_path, settings, TRANSCRIPTION_TIMEOUT)
             await send_long_text(job.message, job.status, text)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            log.exception("Ошибка при распознавании голосового сообщения")
-            try:
-                await job.status.edit_text("Что-то пошло не так при распознавании 😕 Попробуйте ещё раз.")
-            except Exception:
-                log.exception("Не удалось обновить сообщение о статусе")
+        except AudioTooLongError:
+            await report_job_error(job, f"Аудио слишком длинное. Максимум: {MAX_AUDIO_DURATION // 60} мин.")
+        except InferenceTimeoutError:
+            await report_job_error(job, "Время распознавания истекло. Обработка остановлена. Попробуйте отправить запись короче.")
+        except Exception as error:
+            log.error("Ошибка при обработке аудио: %s", type(error).__name__)
+            await report_job_error(job, "Не удалось обработать аудио 😕 Попробуйте другую запись или повторите позже.")
         finally:
+            cleanup_audio(job.audio_path)
             worker_busy = False
-            job.audio_path.unlink(missing_ok=True)
+            admitted_jobs -= 1
             transcription_queue.task_done()
+
+
+async def report_job_error(job: TranscriptionJob, text: str) -> None:
+    try:
+        await send_long_text(job.message, job.status, text)
+    except Exception as error:
+        log.error("Не удалось доставить сообщение об ошибке: %s", type(error).__name__)
 
 
 @dp.message(CommandStart())
@@ -289,6 +274,7 @@ async def on_start(message: Message) -> None:
 
 @dp.message(F.voice | F.audio | F.document)
 async def on_voice(message: Message) -> None:
+    global admitted_jobs
     user_id = message.from_user.id if message.from_user else None
     if not is_allowed(user_id):
         await message.reply("Извините, у вас нет доступа к этому боту.")
@@ -313,42 +299,53 @@ async def on_voice(message: Message) -> None:
     except FileTooLargeError as error:
         await message.reply(str(error))
         return
-    if transcription_queue.full():
+    # Reserve before replying/downloading: concurrent handlers must not all pass
+    # full() and then wait forever while holding files outside the queue.
+    if admitted_jobs >= MAX_QUEUE_SIZE + int(worker_busy):
         await message.reply("Очередь переполнена. Попробуйте отправить аудио немного позже.")
         return
-
-    position = transcription_queue.qsize() + int(worker_busy) + 1
-    status_text = (
-        "Распознаю голосовое сообщение… ⏳"
-        if position == 1 else f"Принято. Позиция в очереди: {position} ⏳"
-    )
-    status = await message.reply(status_text)
-    suffix = Path(file_name).suffix or ".ogg"
-    fd, tmp_path_str = tempfile.mkstemp(suffix=suffix)
-    os.close(fd)
-    tmp_path = Path(tmp_path_str)
+    admitted_jobs += 1
+    position = admitted_jobs
+    status = None
+    tmp_path = None
+    queued = False
     try:
-        await download_audio(media, tmp_path)
-        await transcription_queue.put(TranscriptionJob(message, status, tmp_path, position))
-        log.info(
-            "Аудио получено: user=%s duration=%ss queue=%d",
-            user_id,
-            duration or "unknown",
-            transcription_queue.qsize(),
+        status_text = (
+            "Принято. Скачиваю аудио, затем начну распознавание… ⏳"
+            if position == 1 else f"Принято. В обработке перед вами: {position - 1} ⏳"
         )
-    except FileTooLargeError as error:
-        tmp_path.unlink(missing_ok=True)
-        await status.edit_text(str(error))
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        log.exception("Ошибка при скачивании аудио")
-        await status.edit_text("Не удалось скачать аудио 😕 Попробуйте ещё раз.")
+        status = await message.reply(status_text)
+        suffix = Path(file_name).suffix or ".ogg"
+        fd, tmp_path_str = tempfile.mkstemp(suffix=suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_path_str)
+        await asyncio.wait_for(download_audio(media, tmp_path), timeout=AUDIO_DOWNLOAD_TIMEOUT)
+        transcription_queue.put_nowait(TranscriptionJob(message, status, tmp_path, position))
+        queued = True
+        log.info("Аудио принято: duration=%ss queue=%d", duration or "unknown", transcription_queue.qsize())
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.error("Ошибка при получении аудио: %s", type(error).__name__)
+        if isinstance(error, FileTooLargeError):
+            text = str(error)
+        elif isinstance(error, TimeoutError):
+            text = "Скачивание заняло слишком много времени. Попробуйте отправить запись ещё раз."
+        else:
+            text = "Не удалось скачать аудио 😕 Попробуйте ещё раз."
+        if status is not None:
+            try:
+                await send_long_text(message, status, text)
+            except Exception as delivery_error:
+                log.error("Не удалось доставить ошибку скачивания: %s", type(delivery_error).__name__)
+    finally:
+        if not queued:
+            cleanup_audio(tmp_path)
+            admitted_jobs -= 1
 
 
 async def main() -> None:
-    global model_load_task, pyro_client
-
-    model_load_task = asyncio.create_task(asyncio.to_thread(load_model), name="whisper-model-loader")
+    global pyro_client, admitted_jobs
     worker_task = asyncio.create_task(worker(), name="transcription-worker")
 
     if pyro_client is not None:
@@ -367,6 +364,11 @@ async def main() -> None:
     finally:
         worker_task.cancel()
         await asyncio.gather(worker_task, return_exceptions=True)
+        while not transcription_queue.empty():
+            job = transcription_queue.get_nowait()
+            cleanup_audio(job.audio_path)
+            admitted_jobs -= 1
+            transcription_queue.task_done()
         if pyro_client is not None:
             await pyro_client.stop()
         await bot.session.close()

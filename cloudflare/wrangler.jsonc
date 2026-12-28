@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "telegram-voice-transcriber",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "observability": { "enabled": false },
+  "vars": { "ACCESS_MODE": "public" },
+  "ai": { "binding": "AI" },
+  "durable_objects": {
+    "bindings": [{ "name": "BOT_STATE", "class_name": "BotState" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BotState"] }]
+}

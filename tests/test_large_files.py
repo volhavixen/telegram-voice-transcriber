@@ -1,7 +1,7 @@
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("BOT_TOKEN", "123456789:AAExampleTokenForLocalTestsOnly")
 
@@ -167,50 +167,7 @@ class DownloadAudioTests(unittest.IsolatedAsyncioTestCase):
                 await bot_module.download_audio(media, tmp_path)
 
 
-class LoadModelTests(unittest.TestCase):
-    def test_load_model_passes_configured_cpu_threads(self):
-        original_threads = bot_module.WHISPER_CPU_THREADS
-        bot_module.WHISPER_CPU_THREADS = 4
-        try:
-            with patch.object(bot_module, "WhisperModel") as whisper_model_cls:
-                bot_module.load_model()
-        finally:
-            bot_module.WHISPER_CPU_THREADS = original_threads
-
-        _, kwargs = whisper_model_cls.call_args
-        self.assertEqual(kwargs["cpu_threads"], 4)
-
-
-class TranscribeSyncTests(unittest.TestCase):
-    def test_transcribe_sync_disables_previous_text_conditioning(self):
-        fake_model = MagicMock()
-        fake_model.transcribe.return_value = ([], None)
-
-        bot_module.transcribe_sync(fake_model, Path("/tmp/whatever.wav"))
-
-        _, kwargs = fake_model.transcribe.call_args
-        self.assertFalse(kwargs["condition_on_previous_text"])
-
-
-class GetModelTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self._original_task = bot_module.model_load_task
-
-    def tearDown(self):
-        bot_module.model_load_task = self._original_task
-
-    async def test_get_model_loads_once_and_reuses_the_same_task(self):
-        bot_module.model_load_task = None
-        sentinel = object()
-
-        with patch.object(bot_module, "load_model", return_value=sentinel) as load_model_mock:
-            first = await bot_module.get_model()
-            second = await bot_module.get_model()
-
-        self.assertIs(first, sentinel)
-        self.assertIs(second, sentinel)
-        load_model_mock.assert_called_once()
-
+# Model configuration and process isolation are covered by test_inference_process.py.
 
 if __name__ == "__main__":
     unittest.main()

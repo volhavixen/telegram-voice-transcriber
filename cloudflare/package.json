@@ -1,0 +1,17 @@
+{
+  "name": "telegram-voice-transcriber-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "dry-run": "wrangler deploy --dry-run",
+    "dev": "wrangler dev --local",
+    "deploy": "node tools/deploy.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261217.1",
+    "wrangler": "4.177.0"
+  }
+}
