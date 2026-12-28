@@ -98,6 +98,28 @@ def _write_wav(path, samples, sample_rate=16000, channels=1, value=8192):
 
 
 class ProcessLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_poll_failure_is_sanitized_before_and_after_child_exit(self):
+        for polls in ([BrokenPipeError('private IPC secret')],
+                      [False, BrokenPipeError('private IPC secret')]):
+            with self.subTest(polls=len(polls)):
+                receiver, sender = Mock(), Mock()
+                receiver.poll.side_effect = polls
+                process = Mock(exitcode=7)
+                context = Mock()
+                context.Pipe.return_value = (receiver, sender)
+                context.Process.return_value = process
+                finish = AsyncMock()
+                with patch.object(inference.multiprocessing, 'get_context', return_value=context), \
+                     patch.object(inference, '_finish_process', finish):
+                    with self.assertRaises(RuntimeError) as error:
+                        await inference.run_inference(self.path, SETTINGS, timeout=1)
+                self.assertEqual(str(error.exception), 'Inference child exited without a result')
+                self.assertTrue(error.exception.__suppress_context__)
+                receiver.recv.assert_not_called()
+                finish.assert_awaited_once_with(
+                    process, receiver, sender, None, result_received=False,
+                )
+
     async def test_result_arriving_between_poll_and_exit_check_is_preserved(self):
         receiver = Mock()
         receiver.poll.side_effect = [False, True, True]
@@ -128,6 +150,24 @@ class ProcessLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     def assert_child_reaped(self):
         pid = int(self.path.read_text())
+        if os.name == 'nt':
+            import _winapi
+
+            # os.kill(pid, 0) terminates a live process on Windows.
+            try:
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            except OSError as error:
+                if error.winerror != 87:  # ERROR_INVALID_PARAMETER: PID is absent.
+                    raise
+            else:
+                try:
+                    self.assertEqual(
+                        _winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_OBJECT_0,
+                        f"child {pid} is still running",
+                    )
+                finally:
+                    _winapi.CloseHandle(handle)
+            return
         with self.assertRaises(ProcessLookupError, msg=f"child {pid} is still present"):
             os.kill(pid, 0)
 
@@ -142,6 +182,20 @@ class ProcessLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(inference, "_inference_child", _success_child):
             result = await inference.run_inference(self.path, SETTINGS, timeout=5)
         self.assertEqual(result, "Проверенная расшифровка")
+        self.assert_child_reaped()
+
+    async def test_reaped_assertion_rejects_a_running_child(self):
+        with patch.object(inference, '_inference_child', _hanging_child):
+            task = asyncio.create_task(inference.run_inference(self.path, SETTINGS, timeout=10))
+            try:
+                await self.wait_for_child(task)
+                with self.assertRaises(AssertionError):
+                    self.assert_child_reaped()
+                self.assertFalse(task.done())
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
         self.assert_child_reaped()
 
     async def test_completed_child_runs_finalizers_before_reaping(self):

@@ -73,6 +73,13 @@ def _send_result(connection, result):
         pass
 
 
+def _poll_result(connection):
+    try:
+        return connection.poll()
+    except (EOFError, OSError):
+        raise RuntimeError("Inference child exited without a result") from None
+
+
 def _inference_child(path, settings, connection):
     try:
         audio = _decode_audio(path, settings.max_audio_duration)
@@ -194,7 +201,7 @@ async def run_inference(audio_path: Path, settings: InferenceSettings, timeout: 
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise InferenceTimeoutError("Inference deadline exceeded")
-            if receiver.poll():
+            if _poll_result(receiver):
                 # recv can block after poll when a result exceeds the OS pipe buffer.
                 read_task = asyncio.create_task(asyncio.to_thread(receiver.recv))
                 try:
@@ -216,7 +223,7 @@ async def run_inference(audio_path: Path, settings: InferenceSettings, timeout: 
             if process.exitcode is not None:
                 # The child can send its result and exit between poll() above and
                 # exitcode. Recheck the pipe after observing the completed process.
-                if receiver.poll():
+                if _poll_result(receiver):
                     continue
                 raise RuntimeError("Inference child exited without a result")
             await asyncio.sleep(min(POLL_INTERVAL, remaining))
