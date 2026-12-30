@@ -111,11 +111,12 @@ test('admission deduplicates, reserves quotas, rolls over UTC and caps queue', (
 test('status reflects pending queue and audio quota; jobs/day remains bounded', () => {
   const s = blankState(NOW);
   s.jobs = LIMITS.dailyAudioJobs;
-  s.latest['123'] = 'готово';
-  assert.equal(admit(s, { id: '1', chat: 123, message: 1, kind: 'status' }, NOW).status, 'accepted');
-  assert.match(s.pending[0].text, /Последнее задание: готово/);
+  s.latest['123'] = { text: 'готово', expires: NOW + 1000 };
+  const result = admit(s, { id: '1', chat: 123, message: 1, kind: 'status' }, NOW);
+  assert.equal(result.status, 'accepted');
+  assert.match(result.text, /Последнее задание: готово/);
   assert.equal(admit(s, { id: '2', chat: 123, message: 2, kind: 'audio', file: 'f', seconds: 1 }, NOW).status, 'accepted');
-  assert.equal(s.pending[1].kind, 'text');
+  assert.equal(s.pending[0].kind, 'text');
   assert.equal(s.jobs, LIMITS.dailyAudioJobs);
 });
 

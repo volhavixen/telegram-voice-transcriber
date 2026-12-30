@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramBadRequest
 
 def voice_message():
     return SimpleNamespace(
-        from_user=SimpleNamespace(id=1),
+        from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1, type="private"),
         voice=SimpleNamespace(file_id='synthetic', file_size=100, duration=1),
         audio=None, document=None, reply=AsyncMock(return_value=AsyncMock()),
     )
@@ -52,6 +52,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        allowed = patch.object(app, 'ALLOWED_USER_IDS', frozenset({1}))
+        allowed.start()
+        self.addCleanup(allowed.stop)
         self.original_limit = app.MAX_QUEUE_SIZE
         app.MAX_QUEUE_SIZE = 1
         self.original_queue = app.transcription_queue
@@ -129,10 +132,33 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('распознаю', prior_status[0])
         status.edit_text.assert_any_await('Результат')
 
+    async def test_active_webhook_prevents_polling(self):
+        info = SimpleNamespace(url='https://example.org/telegram')
+        with patch.object(app.bot, 'get_webhook_info', AsyncMock(return_value=info)), \
+             patch.object(app.bot, 'delete_webhook', AsyncMock()) as delete, \
+             patch.object(app.dp, 'start_polling', AsyncMock()) as poll, \
+             patch.object(app.bot.session, 'close', AsyncMock()) as close:
+            with self.assertRaisesRegex(RuntimeError, 'webhook'):
+                await app.main()
+            delete.assert_not_awaited()
+            poll.assert_not_awaited()
+            close.assert_awaited_once()
+
+    async def test_only_allowed_private_chat_can_download(self):
+        for ids, chat, user in [(set(), 1, 1), ({1}, -2, 1), ({1}, 2, 2)]:
+            msg = voice_message()
+            msg.chat = SimpleNamespace(id=chat, type='group' if chat < 0 else 'private')
+            msg.from_user.id = user
+            with patch.object(app, 'ALLOWED_USER_IDS', ids), \
+                 patch.object(app, 'download_audio', AsyncMock()) as download:
+                await app.on_voice(msg)
+                download.assert_not_awaited()
+                msg.reply.assert_not_awaited()
+
     async def test_shutdown_drains_queue_and_releases_admission(self):
         _, _, path = self.enqueue()
         with patch.object(app, 'pyro_client', None), \
-             patch.object(app.bot, 'delete_webhook', AsyncMock()), \
+             patch.object(app.bot, 'get_webhook_info', AsyncMock(return_value=SimpleNamespace(url=''))), \
              patch.object(app.dp, 'start_polling', AsyncMock()), \
              patch.object(app.bot.session, 'close', AsyncMock()):
             await app.main()

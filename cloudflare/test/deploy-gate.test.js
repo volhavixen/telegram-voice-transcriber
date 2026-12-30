@@ -155,3 +155,10 @@ test('Billing Read token is restricted to subscriptions and never reaches Wrangl
   assert.doesNotThrow(() => assertApiResponse({ ok: true, status: 200 },
     '/subscriptions?page=1&per_page=50', 'oauth', true));
 });
+
+test('the published configuration requires a private allowlist', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const config = JSON.parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
+  assert.equal(config.vars.ACCESS_MODE, 'private');
+  validateConfig(config);
+});

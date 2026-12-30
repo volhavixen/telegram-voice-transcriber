@@ -63,11 +63,33 @@ export function blankState(now) {
     pending: [], recent: {}, latest: {} };
 }
 
+// Drop legacy strings without timestamps as well as expired terminal outcomes.
+export function pruneStatuses(s, now) {
+  for (const [chat, entry] of Object.entries(s.latest)) {
+    if (!(entry?.expires > now)) delete s.latest[chat];
+  }
+}
+
+// Only the first outstanding job in each chat is eligible, preserving chat order.
+export function nextJob(s, now) {
+  const seen = new Set();
+  let index = -1, at = Infinity;
+  for (const [i, job] of s.pending.entries()) {
+    if (seen.has(job.chat)) continue;
+    seen.add(job.chat);
+    const due = job.retryAt ?? 0;
+    if (due < at) { index = i; at = due; }
+    if (at <= now) break;
+  }
+  return { index, at };
+}
+
 export function admit(s, job, now) {
+  pruneStatuses(s, now);
   const day = new Date(now).toISOString().slice(0, 10);
   if (s.day !== day) Object.assign(s, { day, updates: 0, jobs: 0, seconds: 0 });
   if (Object.hasOwn(s.recent, job.id)) return { status: 'duplicate' };
-  if (s.pending.length >= LIMITS.queue) return { status: 'busy' };
+  if (job.kind !== 'status' && s.pending.length >= LIMITS.queue) return { status: 'busy' };
   // Retain three days of update IDs. At most 250 updates/day can be persisted.
   for (const [id, at] of Object.entries(s.recent)) if (now - at > 3 * 86400000) delete s.recent[id];
   if (s.updates >= LIMITS.dailyUpdates) return { status: 'throttled' };
@@ -84,10 +106,14 @@ export function admit(s, job, now) {
     }
   }
   if (job.kind === 'status') {
-    job = { ...job, kind: 'text', text: `В очереди: ${s.pending.length}. Последнее задание: ${s.latest[job.chat] ?? 'пока нет'}. Использовано ${Math.ceil(s.seconds / 60)} из 120 минут за ${s.day} (UTC).` };
+    const own = s.pending.filter(j => j.chat === job.chat && j.kind === 'audio');
+    const active = own.at(-1);
+    const label = active ? ({ queued: 'в очереди', transcribing: 'распознаётся',
+      delivering: 'отправляется' })[active.phase] : s.latest[job.chat]?.text;
+    return { status: 'accepted', kind: 'status',
+      text: `В очереди: ${own.length}. Последнее задание: ${label ?? 'пока нет'}. Использовано ${Math.ceil(s.seconds / 60)} из 120 минут за ${s.day} (UTC).` };
   }
   s.pending.push(job);
-  if (job.kind === 'audio') s.latest[job.chat] = 'в очереди';
   return { status: 'accepted', kind: job.kind };
 }
 

@@ -7,7 +7,7 @@
   "preview_urls": false,
   "send_metrics": false,
   "observability": { "enabled": false },
-  "vars": { "ACCESS_MODE": "public" },
+  "vars": { "ACCESS_MODE": "private" },
   "ai": { "binding": "AI" },
   "durable_objects": {
     "bindings": [{ "name": "BOT_STATE", "class_name": "BotState" }]

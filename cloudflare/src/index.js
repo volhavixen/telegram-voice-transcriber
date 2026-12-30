@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { LIMITS, MODEL, ERROR_TEXT, JobError, allowedUsers, accessReady, authorized, parseUpdate,
-  blankState, admit, readBounded, splitText } from './rules.js';
+  blankState, admit, nextJob, pruneStatuses, readBounded, splitText } from './rules.js';
 
 const VERSION = 'cloudflare-v1';
 function ready(env) {
@@ -25,6 +25,9 @@ export default {
     try {
       // One durable coordinator for this bot: global quota and serial inference.
       const result = await env.BOT_STATE.getByName('bot-v1').accept(job);
+      if (result.kind === 'status') {
+        return Response.json({ method: 'sendMessage', chat_id: job.chat, text: result.text });
+      }
       if (result.status === 'busy') return new Response('Busy', { status: 503 });
       if (result.status === 'throttled') {
         // Telegram executes this reply; do not retry an exhausted update forever.
@@ -40,6 +43,13 @@ export default {
   },
 };
 
+async function schedule(tx, s, now) {
+  const expiry = Math.min(...Object.values(s.latest).map(item => item.expires));
+  const due = Math.min(nextJob(s, now).at, expiry);
+  if (Number.isFinite(due)) await tx.setAlarm(Math.max(now + 1000, due));
+  else await tx.deleteAlarm();
+}
+
 export class BotState extends DurableObject {
   async edit(fn) {
     return this.ctx.storage.transaction(async tx => {
@@ -53,11 +63,17 @@ export class BotState extends DurableObject {
   async accept(job) {
     return this.ctx.storage.transaction(async tx => {
       const s = await tx.get('state') ?? blankState(Date.now());
-      const result = admit(s, job, Date.now());
+      const now = Date.now();
+      const head = s.pending[0];
+      const result = admit(s, job, now);
       if (result.status === 'accepted') {
         await tx.put('state', s);
         // Alarm and admission commit atomically, before acknowledging Telegram.
-        if (await tx.getAlarm() === null) await tx.setAlarm(Date.now() + 1000);
+        // Preserve the watchdog while an external call is in progress.
+        const alarm = await tx.getAlarm();
+        if (alarm === null || ((!head || head.retryAt) && alarm > now + 1000)) {
+          await schedule(tx, s, now);
+        }
       }
       return result;
     });
@@ -119,10 +135,24 @@ export class BotState extends DurableObject {
   }
 
   async alarm() {
-    let job = await this.edit(s => s.pending[0] ?? null);
+    let job = await this.ctx.storage.transaction(async tx => {
+      const now = Date.now();
+      const s = await tx.get('state') ?? blankState(now);
+      pruneStatuses(s, now);
+      const { index, at } = nextJob(s, now);
+      if (at > now) {
+        await tx.put('state', s);
+        await schedule(tx, s, now);
+        return null;
+      }
+      if (index > 0) s.pending.unshift(...s.pending.splice(index, 1));
+      delete s.pending[0].retryAt;
+      await tx.put('state', s);
+      // A durable watchdog covers runtime replacement during an external call.
+      await tx.setAlarm(now + 14 * 60 * 1000);
+      return s.pending[0];
+    });
     if (!job) return;
-    // A durable watchdog also covers runtime replacement during an external call.
-    await this.ctx.storage.setAlarm(Date.now() + 14 * 60 * 1000);
     if (job.sending) {
       await this.finish(job, 'доставка не подтверждена; часть текста могла прийти. Отправьте запись повторно');
       return;
@@ -132,7 +162,7 @@ export class BotState extends DurableObject {
       job = await this.prepare(job, [ERROR_TEXT.interrupted], true);
     } else if (job.phase === 'queued') {
       if (job.kind === 'audio') {
-        await this.edit(s => { s.pending[0].phase = 'transcribing'; s.latest[job.chat] = 'распознаётся'; });
+        await this.edit(s => { s.pending[0].phase = 'transcribing'; });
         let texts, failed = false;
         try { texts = await this.transcribe(job); }
         catch (e) { texts = [ERROR_TEXT[e.code] ?? ERROR_TEXT.ai]; failed = true; }
@@ -146,8 +176,14 @@ export class BotState extends DurableObject {
           reply_parameters: { message_id: job.message, allow_sending_without_reply: true } });
       } catch (e) {
         if (e.retryAfter && (job.deliveryRetries ?? 0) < 3) {
-          await this.edit(s => { s.pending[0].sending = false; s.pending[0].deliveryRetries = (job.deliveryRetries ?? 0) + 1; });
-          await this.ctx.storage.setAlarm(Date.now() + e.retryAfter * 1000);
+          await this.ctx.storage.transaction(async tx => {
+            const s = await tx.get('state');
+            const now = Date.now();
+            Object.assign(s.pending[0], { sending: false, deliveryRetries: (job.deliveryRetries ?? 0) + 1,
+              retryAt: now + e.retryAfter * 1000 });
+            await tx.put('state', s);
+            await schedule(tx, s, now);
+          });
           return;
         }
         // No blind retry on network/5xx: sendMessage may already have succeeded.
@@ -171,11 +207,11 @@ export class BotState extends DurableObject {
       const s = await tx.get('state');
       if (s.pending[0]?.id !== job.id) throw new Error('Queue order');
       s.pending.shift(); // Remove file ID and transcript after delivery/terminal failure.
-      if (job.kind === 'audio') s.latest[job.chat] = status;
+      const now = Date.now();
+      pruneStatuses(s, now);
+      if (job.kind === 'audio') s.latest[job.chat] = { text: status, expires: now + 86400000 };
       await tx.put('state', s);
-      // Admission can interleave with network I/O; never delete its new alarm.
-      if (s.pending.length) await tx.setAlarm(Date.now() + 1000);
-      else await tx.deleteAlarm();
+      await schedule(tx, s, now);
     });
   }
 }

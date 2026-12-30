@@ -132,8 +132,10 @@ class TranscriptionJob:
     position: int
 
 
-def is_allowed(user_id: int | None) -> bool:
-    return user_id is not None and (not ALLOWED_USER_IDS or user_id in ALLOWED_USER_IDS)
+def is_allowed(message: Message) -> bool:
+    return bool(message.from_user and message.chat.type == "private"
+                and message.chat.id == message.from_user.id
+                and message.from_user.id in ALLOWED_USER_IDS)
 
 
 def large_file_support_active() -> bool:
@@ -263,8 +265,7 @@ async def report_job_error(job: TranscriptionJob, text: str) -> None:
 
 @dp.message(CommandStart())
 async def on_start(message: Message) -> None:
-    if not is_allowed(message.from_user.id if message.from_user else None):
-        await message.reply("Извините, у вас нет доступа к этому боту.")
+    if not is_allowed(message):
         return
     await message.reply(
         "Привет! Пришлите или перешлите мне голосовое или аудиосообщение — "
@@ -275,9 +276,7 @@ async def on_start(message: Message) -> None:
 @dp.message(F.voice | F.audio | F.document)
 async def on_voice(message: Message) -> None:
     global admitted_jobs
-    user_id = message.from_user.id if message.from_user else None
-    if not is_allowed(user_id):
-        await message.reply("Извините, у вас нет доступа к этому боту.")
+    if not is_allowed(message):
         return
 
     media = message.voice or message.audio or message.document
@@ -346,6 +345,15 @@ async def on_voice(message: Message) -> None:
 
 async def main() -> None:
     global pyro_client, admitted_jobs
+    try:
+        if not ALLOWED_USER_IDS or any(uid <= 0 for uid in ALLOWED_USER_IDS):
+            raise RuntimeError("Укажите разрешённые Telegram ID в ALLOWED_USER_IDS")
+        if (await bot.get_webhook_info()).url:
+            raise RuntimeError("У бота активен webhook. Для локального запуска используйте отдельного бота.")
+    except BaseException:
+        await bot.session.close()
+        raise
+
     worker_task = asyncio.create_task(worker(), name="transcription-worker")
 
     if pyro_client is not None:
@@ -359,7 +367,6 @@ async def main() -> None:
             pyro_client = None
 
     try:
-        await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
     finally:
         worker_task.cancel()

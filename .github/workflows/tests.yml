@@ -18,6 +18,24 @@ on:
         default: false
 
 jobs:
+  worker:
+    name: Cloudflare Worker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: cloudflare
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - run: npm ci
+      - run: npm test
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -47,7 +65,7 @@ jobs:
   deploy:
     name: Deploy to VPS
     if: github.event_name == 'workflow_dispatch' && inputs.deploy_legacy_vps && github.ref == 'refs/heads/main' && vars.VPS_DEPLOY_ENABLED == 'true'
-    needs: test
+    needs: [test, worker]
     runs-on: ubuntu-latest
     permissions:
       contents: read

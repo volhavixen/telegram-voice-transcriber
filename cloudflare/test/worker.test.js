@@ -99,7 +99,7 @@ test('real SQLite DO alarm downloads once, invokes AI once and delivers transcri
   assert.equal(h.calls.ai.length, 1);
   assert.equal(h.calls.sendMessage.length, 1);
   assert.equal(h.calls.sendMessage[0].text, 'Распознанный текст');
-  assert.equal(await h.stub.alarmAt(), null);
+  assert.ok(await h.stub.alarmAt() > Date.now() + 23 * 3600000);
 });
 
 test('public ingress shares one durable budget across users and keeps private-chat gates', async t => {
@@ -165,11 +165,15 @@ test('429 send rejection retries via alarm without a second AI call', async t =>
     : json({ ok: true, result: { message_id: 777 } }) });
   await h.post(incoming(11));
   await h.stub.triggerAlarm();
-  const interim = await h.stub.inspect();
+  const interim = JSON.parse(JSON.stringify(await h.stub.inspect()));
   assert.equal(interim.pending.length, 1);
   assert.equal(interim.pending[0].next, 0);
   assert.equal(interim.pending[0].sending, false);
   assert.ok((await h.stub.alarmAt()) > Date.now());
+  await h.stub.triggerAlarm();
+  assert.equal(h.calls.sendMessage.length, 1);
+  interim.pending[0].retryAt = 1;
+  await h.stub.replaceState(interim);
   await h.stub.triggerAlarm();
   assert.equal(h.calls.ai.length, 1);
   assert.equal(h.calls.sendMessage.length, 2);
@@ -196,7 +200,7 @@ test('429 retry delay beyond one hour is not shortened or retried', async t => {
   assert.equal(h.calls.ai.length, 1);
   assert.equal(h.calls.sendMessage.length, 1);
   assert.equal((await h.stub.inspect()).pending.length, 0);
-  assert.equal(await h.stub.alarmAt(), null);
+  assert.ok(await h.stub.alarmAt() > Date.now() + 23 * 3600000);
 });
 
 test('interrupted inference on restart does not call AI twice', async t => {
@@ -263,4 +267,40 @@ test('concurrent ingress serializes admissions and caps the persisted queue', as
   const state = await h.stub.inspect();
   assert.equal(state.pending.length, 20);
   assert.equal(state.updates, 20);
+});
+
+test('status bypasses the queue and reports the current state only to its owner', async t => {
+  const h = await harness(t);
+  await h.post(incoming(401));
+  await h.stub.clearAlarm();
+  const status = async id => (await h.post(incoming(id, { text: '/status' }))).json();
+  assert.match((await status(402)).text, /В очереди: 1/);
+  assert.equal((await h.stub.inspect()).pending.length, 1);
+  await h.stub.triggerAlarm();
+  assert.match((await status(403)).text, /готово/);
+  const state = JSON.parse(JSON.stringify(await h.stub.inspect()));
+  state.latest[123].expires = 1;
+  await h.stub.replaceState(state);
+  await h.stub.triggerAlarm();
+  assert.deepEqual((await h.stub.inspect()).latest, {});
+  assert.equal(await h.stub.alarmAt(), null);
+  assert.match((await status(404)).text, /пока нет/);
+});
+
+test('a late arrival in another chat bypasses a delayed send without reordering the first chat', async t => {
+  const h = await harness(t, { bindings: { ALLOWED_USER_IDS: '123,456' },
+    sendResponse: n => n === 1 ? json({ ok: false, parameters: { retry_after: 600 } }, 429)
+      : json({ ok: true, result: {} }) });
+  await h.post(incoming(410));
+  await h.stub.triggerAlarm();
+  await h.post(incoming(411));
+  assert.ok(await h.stub.alarmAt() > Date.now() + 590000);
+  const other = incoming(412);
+  other.message.chat.id = other.message.from.id = 456;
+  await h.post(other);
+  assert.ok(await h.stub.alarmAt() < Date.now() + 5000);
+  await h.stub.triggerAlarm();
+  assert.deepEqual(h.calls.sendMessage.map(m => m.chat_id), [123, 456]);
+  assert.deepEqual((await h.stub.inspect()).pending.map(j => j.id), ['410', '411']);
+  assert.ok(await h.stub.alarmAt() > Date.now() + 590000);
 });
